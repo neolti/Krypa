@@ -21,9 +21,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use krypa_engine_api::{NavigationKind, NavigationRequest, NavigationTarget, SessionId};
 use url::Url;
 
-use crate::app::NavDecision;
+use crate::app::{NavDecision, TextEventError};
 use crate::geometry::{Insets, Viewport};
 use crate::input::Phase;
+use crate::text_input::{TextEventKind, MAX_RAW_BYTES};
 use crate::view::{Next, View, ViewError};
 use crate::wire::{command_to_json, HostEvent, MAX_EVENT_BYTES};
 
@@ -83,6 +84,15 @@ pub const KRYPA_TOUCH_CANCELLED: u32 = 3;
 
 /// `krypa_view_render` wrote this to `next_frame_ms`: nothing is pending, sleep until input.
 pub const KRYPA_IDLE: u32 = u32::MAX;
+
+/// `krypa_view_text_input_event` kinds: the field's text changed.
+pub const KRYPA_TEXT_SET: u32 = 0;
+/// The return key ("Go") was pressed.
+pub const KRYPA_TEXT_SUBMIT: u32 = 1;
+/// The keyboard or the field went away without a submit.
+pub const KRYPA_TEXT_DISMISS: u32 = 2;
+/// Largest text the shell may send in one text event, in bytes.
+pub const KRYPA_MAX_TEXT_BYTES: usize = MAX_RAW_BYTES;
 
 /// Safe-area insets in points.
 #[repr(C)]
@@ -533,6 +543,163 @@ pub unsafe extern "C" fn krypa_view_web_placement(
     }
 }
 
+/// Copies `json` to `buf` and reports its size in `*out_len`, the way
+/// `krypa_view_next_command` does: too small a buffer is `KRYPA_ERR_BUFFER_TOO_SMALL` with
+/// the size needed.
+///
+/// # Safety
+/// `out_len` must be writable; `buf` null or valid for writing `cap` bytes.
+unsafe fn write_json(json: &str, buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+    // SAFETY: writable by contract.
+    unsafe { *out_len = json.len() };
+    if buf.is_null() || cap < json.len() {
+        return KRYPA_ERR_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `buf` is valid for `cap >= json.len()` bytes by contract and cannot overlap
+    // the freshly allocated `json`.
+    unsafe { std::ptr::copy_nonoverlapping(json.as_ptr(), buf, json.len()) };
+    KRYPA_OK
+}
+
+/// The native text field the shell should show, as JSON (`TextInputInfo`, text_input.rs).
+/// `*out_len` is 0 with `KRYPA_OK` when no text field has focus (hide the keyboard). Too
+/// small a buffer gives `KRYPA_ERR_BUFFER_TOO_SMALL` and the size needed.
+///
+/// # Safety
+/// `view` must be null or a live handle; `out_len` null or writable; `buf` null or valid for
+/// writing `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn krypa_view_text_input(
+    view: *mut KrypaView,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KRYPA_ERR_NULL;
+    }
+    // SAFETY: checked non-null; writable by contract.
+    unsafe { *out_len = 0 };
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        with_view(view, |v| {
+            let Some(info) = v.app().text_input_info() else {
+                return KRYPA_OK;
+            };
+            match serde_json::to_string(&info) {
+                // SAFETY: forwarded from the enclosing contract.
+                Ok(json) => write_json(&json, buf, cap, out_len),
+                Err(_) => KRYPA_ERR_INVALID_ARG,
+            }
+        })
+    }
+}
+
+/// One event from the native text field: `kind` is a `KRYPA_TEXT_*` value, `generation` the
+/// number from `krypa_view_text_input`, `text` the field's whole text (UTF-8, may be empty;
+/// ignored for `KRYPA_TEXT_DISMISS`). The text is untrusted: invalid UTF-8 or more than
+/// `KRYPA_MAX_TEXT_BYTES` is `KRYPA_ERR_INVALID_ARG` (and the shell is told to take Rust's
+/// text back through the next `krypa_view_text_input`); control characters are removed and
+/// the length capped. `KRYPA_ERR_REJECTED` means the focus has ended: ignore.
+///
+/// # Safety
+/// `view` must be null or a live handle; `text` null or valid for reading `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn krypa_view_text_input_event(
+    view: *mut KrypaView,
+    generation: u64,
+    kind: u32,
+    text: *const u8,
+    len: usize,
+) -> i32 {
+    let kind = match kind {
+        KRYPA_TEXT_SET => TextEventKind::Set,
+        KRYPA_TEXT_SUBMIT => TextEventKind::Submit,
+        KRYPA_TEXT_DISMISS => TextEventKind::Dismiss,
+        _ => return KRYPA_ERR_INVALID_ARG,
+    };
+    if len > MAX_RAW_BYTES {
+        return KRYPA_ERR_INVALID_ARG;
+    }
+    let bytes: &[u8] = if len == 0 {
+        &[]
+    } else if text.is_null() {
+        return KRYPA_ERR_NULL;
+    } else {
+        // SAFETY: non-null, `len` readable bytes by contract, and `len` is bounded above.
+        unsafe { std::slice::from_raw_parts(text, len) }
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        with_view(view, |v| {
+            match v.app_mut().text_input_event(generation, kind, bytes) {
+                Ok(()) => KRYPA_OK,
+                Err(TextEventError::Stale) => KRYPA_ERR_REJECTED,
+                Err(TextEventError::Invalid(_)) => KRYPA_ERR_INVALID_ARG,
+            }
+        })
+    }
+}
+
+/// How far the keyboard reaches up from the bottom edge of the view, in points (0 = hidden;
+/// compute it from the keyboard's frame and ignore a floating keyboard). NaN, infinity and
+/// negative values count as 0. Rust applies it only while its own text field has focus, so
+/// a keyboard raised by a web page does not move the UI.
+///
+/// # Safety
+/// `view` must be null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn krypa_view_set_keyboard(view: *mut KrypaView, overlap: f32) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        with_view(view, |v| {
+            v.app_mut().set_keyboard_overlap(overlap);
+            KRYPA_OK
+        })
+    }
+}
+
+/// The accessibility elements of the last frame as a JSON array (`Element`,
+/// accessibility.rs), for `UIAccessibilityElement`s. `*out_revision` is always set to the
+/// current revision; if it equals `known_revision` nothing is written and `*out_len` is 0
+/// (`[]` is 2 bytes, so 0 is unambiguous). Too small a buffer gives
+/// `KRYPA_ERR_BUFFER_TOO_SMALL` and the size needed.
+///
+/// # Safety
+/// `view` must be null or a live handle; `out_len` and `out_revision` null or writable; `buf`
+/// null or valid for writing `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn krypa_view_accessibility(
+    view: *mut KrypaView,
+    known_revision: u64,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    out_revision: *mut u64,
+) -> i32 {
+    if out_len.is_null() || out_revision.is_null() {
+        return KRYPA_ERR_NULL;
+    }
+    // SAFETY: both checked non-null; writable by contract.
+    unsafe {
+        *out_len = 0;
+        *out_revision = 0;
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        with_view(view, |v| {
+            let a = v.app().accessibility();
+            // SAFETY: `out_revision` was checked non-null above.
+            *out_revision = a.revision();
+            if a.revision() == known_revision {
+                return KRYPA_OK;
+            }
+            // SAFETY: forwarded from the enclosing contract.
+            write_json(&a.to_json(), buf, cap, out_len)
+        })
+    }
+}
+
 /// TEST ONLY (feature `debug-start-url`, absent from release builds): opens `url` as if the
 /// user had typed it in the launcher.
 ///
@@ -738,13 +905,24 @@ mod tests {
             "krypa_view_next_command",
             "krypa_view_decide_navigation",
             "krypa_view_web_placement",
+            "krypa_view_text_input",
+            "krypa_view_text_input_event",
+            "krypa_view_set_keyboard",
+            "krypa_view_accessibility",
         ] {
             assert!(
                 header.contains(&format!("{name}(")),
                 "{name} missing from header"
             );
         }
-        let constants: [(&str, i64); 24] = [
+        let constants: [(&str, i64); 28] = [
+            (
+                "KRYPA_MAX_TEXT_BYTES",
+                i64::try_from(KRYPA_MAX_TEXT_BYTES).unwrap(),
+            ),
+            ("KRYPA_TEXT_SET", KRYPA_TEXT_SET.into()),
+            ("KRYPA_TEXT_SUBMIT", KRYPA_TEXT_SUBMIT.into()),
+            ("KRYPA_TEXT_DISMISS", KRYPA_TEXT_DISMISS.into()),
             ("KRYPA_ERR_REJECTED", KRYPA_ERR_REJECTED.into()),
             (
                 "KRYPA_ERR_BUFFER_TOO_SMALL",
@@ -995,5 +1173,196 @@ mod tests {
             assert_eq!(krypa_view_web_placement(view, null_mut()), KRYPA_ERR_NULL);
             krypa_view_destroy(view);
         }
+    }
+
+    // ---- text input, keyboard, accessibility ----
+
+    fn text_info(view: *mut KrypaView) -> Option<String> {
+        let mut buf = vec![0u8; 4096];
+        let mut len = 0usize;
+        // SAFETY: `view` is live, `buf` has 4096 writable bytes, `len` is writable.
+        let status = unsafe { krypa_view_text_input(view, buf.as_mut_ptr(), buf.len(), &mut len) };
+        assert_eq!(status, KRYPA_OK);
+        (len > 0).then(|| String::from_utf8(buf[..len].to_vec()).unwrap())
+    }
+
+    fn text_event(view: *mut KrypaView, generation: u64, kind: u32, text: &[u8]) -> i32 {
+        // SAFETY: `view` is live; the slice outlives the call.
+        unsafe { krypa_view_text_input_event(view, generation, kind, text.as_ptr(), text.len()) }
+    }
+
+    /// Focus the address field through the same touch path the shell uses.
+    fn focus(view: *mut KrypaView) -> u64 {
+        // SAFETY: `view` is a live handle used from one thread.
+        let h = unsafe { &mut *view };
+        let (x, y) = {
+            for i in 0..6 {
+                h.view.render(f64::from(i) * 0.016).unwrap();
+            }
+            let e = h
+                .view
+                .app()
+                .accessibility()
+                .elements()
+                .iter()
+                .find(|e| e.label == "Search or enter address")
+                .cloned()
+                .unwrap();
+            (e.x + e.w / 2.0, e.y + e.h / 2.0)
+        };
+        for (phase, t) in [(Phase::Began, 0.1), (Phase::Ended, 0.2)] {
+            h.view.touch(1, phase, x, y);
+            for i in 0..4 {
+                h.view.render(t + f64::from(i) * 0.016).unwrap();
+            }
+        }
+        let info = text_info(view).expect("the field has focus");
+        let json: serde_json::Value = serde_json::from_str(&info).unwrap();
+        json["generation"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn text_calls_on_null_or_bad_arguments_fail_without_a_crash() {
+        let mut len = 0usize;
+        let mut rev = 0u64;
+        // SAFETY: null handles and writable out pointers; nothing is dereferenced wrongly.
+        unsafe {
+            assert_eq!(
+                krypa_view_text_input(null_mut(), null_mut(), 0, &mut len),
+                KRYPA_ERR_NULL
+            );
+            assert_eq!(
+                krypa_view_text_input(null_mut(), null_mut(), 0, null_mut()),
+                KRYPA_ERR_NULL
+            );
+            assert_eq!(krypa_view_set_keyboard(null_mut(), 1.0), KRYPA_ERR_NULL);
+            assert_eq!(
+                krypa_view_accessibility(null_mut(), 0, null_mut(), 0, &mut len, &mut rev),
+                KRYPA_ERR_NULL
+            );
+            assert_eq!(
+                krypa_view_accessibility(null_mut(), 0, null_mut(), 0, null_mut(), &mut rev),
+                KRYPA_ERR_NULL
+            );
+        }
+        let view = headless_handle();
+        assert_eq!(
+            text_event(view, 1, 99, b""),
+            KRYPA_ERR_INVALID_ARG,
+            "unknown kind"
+        );
+        // SAFETY: `view` is live; a null text with a non-zero length must be refused.
+        unsafe {
+            assert_eq!(
+                krypa_view_text_input_event(view, 1, KRYPA_TEXT_SET, null(), 4),
+                KRYPA_ERR_NULL
+            );
+            assert_eq!(
+                krypa_view_text_input_event(
+                    view,
+                    1,
+                    KRYPA_TEXT_SET,
+                    [0u8].as_ptr(),
+                    KRYPA_MAX_TEXT_BYTES + 1
+                ),
+                KRYPA_ERR_INVALID_ARG
+            );
+            krypa_view_destroy(view);
+        }
+    }
+
+    /// Why: the shell must be able to learn that no field has focus (len 0 = hide the
+    /// keyboard) and that a late event is refused rather than applied.
+    #[test]
+    fn no_focus_means_no_text_info_and_events_are_rejected() {
+        let view = headless_handle();
+        assert!(text_info(view).is_none());
+        assert_eq!(
+            text_event(view, 1, KRYPA_TEXT_SET, b"x"),
+            KRYPA_ERR_REJECTED
+        );
+        assert_eq!(
+            text_event(view, 0, KRYPA_TEXT_DISMISS, b""),
+            KRYPA_ERR_REJECTED
+        );
+        // SAFETY: `view` is live and not used afterwards.
+        unsafe { krypa_view_destroy(view) };
+    }
+
+    #[test]
+    fn typing_through_the_abi_reaches_the_address_and_bad_bytes_do_not() {
+        let view = headless_handle();
+        let generation = focus(view);
+        assert_eq!(
+            text_event(view, generation, KRYPA_TEXT_SET, b"exam"),
+            KRYPA_OK
+        );
+        assert_eq!(
+            text_event(view, generation, KRYPA_TEXT_SET, &[0xFF]),
+            KRYPA_ERR_INVALID_ARG
+        );
+        let json: serde_json::Value = serde_json::from_str(&text_info(view).unwrap()).unwrap();
+        assert_eq!(json["text"], "exam", "refused bytes changed nothing");
+        assert_eq!(
+            text_event(view, generation + 1, KRYPA_TEXT_SET, b"x"),
+            KRYPA_ERR_REJECTED
+        );
+        assert_eq!(
+            text_event(view, generation, KRYPA_TEXT_DISMISS, b""),
+            KRYPA_OK
+        );
+        // SAFETY: `view` is live and not used afterwards.
+        unsafe { krypa_view_destroy(view) };
+    }
+
+    #[test]
+    fn a_small_buffer_for_the_text_info_reports_the_size_needed() {
+        let view = headless_handle();
+        focus(view);
+        let mut len = 0usize;
+        let mut one = [0u8; 1];
+        // SAFETY: `view` is live; one writable byte; `len` writable.
+        let status = unsafe { krypa_view_text_input(view, one.as_mut_ptr(), 1, &mut len) };
+        assert_eq!(status, KRYPA_ERR_BUFFER_TOO_SMALL);
+        assert!(len > 20);
+        // SAFETY: `view` is live and not used afterwards.
+        unsafe { krypa_view_destroy(view) };
+    }
+
+    /// Why: the shell polls the elements every frame; it must only receive them when they
+    /// changed.
+    #[test]
+    fn accessibility_is_sent_only_when_it_changed() {
+        let view = headless_handle();
+        for i in 0..6 {
+            // SAFETY: `view` is a live handle used from one thread.
+            unsafe { (*view).view.render(f64::from(i) * 0.016).unwrap() };
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        let (mut len, mut rev) = (0usize, 0u64);
+        // SAFETY: `view` is live, `buf` has 16 KiB writable bytes, out pointers writable.
+        let status = unsafe {
+            krypa_view_accessibility(view, 0, buf.as_mut_ptr(), buf.len(), &mut len, &mut rev)
+        };
+        assert_eq!(status, KRYPA_OK);
+        assert!(len > 2 && rev > 0);
+        let json = String::from_utf8(buf[..len].to_vec()).unwrap();
+        assert!(json.contains("Search or enter address"), "{json}");
+        let mut again = 0usize;
+        let mut rev2 = 0u64;
+        // SAFETY: as above.
+        let status = unsafe {
+            krypa_view_accessibility(
+                view,
+                rev,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut again,
+                &mut rev2,
+            )
+        };
+        assert_eq!((status, again, rev2), (KRYPA_OK, 0, rev));
+        // SAFETY: `view` is live and not used afterwards.
+        unsafe { krypa_view_destroy(view) };
     }
 }
