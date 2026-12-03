@@ -5,8 +5,8 @@
 use egui::accesskit::Role;
 use egui::epaint::Vertex;
 use egui::{
-    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Label, Layout, Margin,
-    Mesh, Modal, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
+    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Label, Layout,
+    Margin, Mesh, Modal, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
     WidgetInfo,
 };
 use krypa_apps::IconPurpose;
@@ -84,12 +84,18 @@ pub fn text_button(ui: &mut Ui, t: &Tokens, label: &str, kind: ButtonKind) -> eg
 pub struct AddressFieldResult {
     /// The user asked to submit the text (Enter or the Go button).
     pub submitted: bool,
+    /// Where the text field is, in points.
+    pub rect: Rect,
+    /// The text field has keyboard focus: the host must show its keyboard.
+    pub has_focus: bool,
 }
 
 /// The search/address field with its Go button. The caller owns the text and decides what
 /// it means; the field never interprets it.
 pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressFieldResult {
     let mut submitted = false;
+    let mut rect = Rect::NOTHING;
+    let mut has_focus = false;
     ui.horizontal(|ui| {
         let go_width = 64.0;
         let field_width = (ui.available_width() - go_width - ui.spacing().item_spacing.x).max(80.0);
@@ -102,6 +108,13 @@ pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressField
                 .font(FontId::proportional(17.0))
                 .align(Align2::LEFT_CENTER),
         );
+        rect = resp.rect;
+        has_focus = resp.has_focus();
+        // A keyboard shrinks the visible area (the host reports it as a safe-area inset):
+        // keep the focused field in view, also after the area changed under it.
+        if has_focus && !ui.clip_rect().contains_rect(resp.rect) {
+            resp.scroll_to_me(Some(Align::Center));
+        }
         // The hint is only a placeholder; give assistive technology a real name.
         ui.ctx().accesskit_node_builder(resp.id, |node| {
             node.set_label(strings::ADDRESS_FIELD_LABEL);
@@ -121,7 +134,11 @@ pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressField
         );
         submitted |= go.clicked();
     });
-    AddressFieldResult { submitted }
+    AddressFieldResult {
+        submitted,
+        rect,
+        has_focus,
+    }
 }
 
 /// The icon of an app card: an uploaded texture and how the manifest says it may be used.

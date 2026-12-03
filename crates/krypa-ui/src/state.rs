@@ -118,6 +118,34 @@ pub enum Intent {
     SettingsChanged,
 }
 
+/// What kind of text a native input takes: the host picks keyboard type, capitalisation and
+/// autocorrection from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPurpose {
+    /// The address or search field: URL-friendly keyboard, no autocapitalisation, no
+    /// autocorrection, "Go" as the return key.
+    Address,
+}
+
+/// A text field has keyboard focus. On platforms without winit the host cannot learn this
+/// from egui's own IME output, so it is reported here: while this is `Some` the host shows
+/// its keyboard and a native field over `rect`; when it becomes `None` the host hides both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextInputRequest {
+    /// The field, in points.
+    pub rect: Rect,
+    /// What it takes.
+    pub purpose: TextPurpose,
+    /// Placeholder shown while the field is empty (also its accessible name).
+    pub placeholder: &'static str,
+    /// Field background, RGBA, so a native field can match the theme exactly.
+    pub background: [u8; 4],
+    /// Text colour, RGBA.
+    pub text: [u8; 4],
+    /// Caret and selection colour, RGBA.
+    pub accent: [u8; 4],
+}
+
 /// Everything one UI frame produces for the platform shell.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameOutput {
@@ -132,6 +160,8 @@ pub struct FrameOutput {
     /// The frame changes with time (spinner); the caller should keep drawing. When
     /// `false`, drawing again is only needed on input or when egui asks for a repaint.
     pub animating: bool,
+    /// A text field has focus (see [`TextInputRequest`]); `None` when none has.
+    pub text_input: Option<TextInputRequest>,
 }
 
 impl FrameOutput {
