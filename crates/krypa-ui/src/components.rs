@@ -5,7 +5,7 @@
 use egui::accesskit::Role;
 use egui::epaint::Vertex;
 use egui::{
-    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
+    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Label, Layout, Margin,
     Mesh, Modal, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
     WidgetInfo,
 };
@@ -408,6 +408,9 @@ pub fn loading_indicator(ui: &mut Ui, t: &Tokens, reduced_motion: bool, label: &
     });
 }
 
+/// Space kept free on each side of the error text, in points.
+const ERROR_SIDE_MARGIN: f32 = 24.0;
+
 /// Full-area error message with one retry button. Returns true when retry was pressed.
 pub fn error_view(ui: &mut Ui, t: &Tokens, title: &str, body: &str, retry: &str) -> bool {
     let mut pressed = false;
@@ -417,7 +420,15 @@ pub fn error_view(ui: &mut Ui, t: &Tokens, title: &str, body: &str, retry: &str)
         paint_icon(ui.painter(), rect, Icon::Warning, t.danger);
         ui.add_space(8.0);
         ui.label(RichText::new(title).size(20.0).strong().color(t.text));
-        ui.label(RichText::new(body).color(t.text_muted));
+        // The sentence wraps inside side margins instead of running edge to edge.
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 2.0 * ERROR_SIDE_MARGIN).max(120.0));
+            ui.add(
+                Label::new(RichText::new(body).color(t.text_muted))
+                    .wrap()
+                    .halign(Align::Center),
+            );
+        });
         ui.add_space(12.0);
         pressed = text_button(ui, t, retry, ButtonKind::Primary).clicked();
     });

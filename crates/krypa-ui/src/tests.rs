@@ -452,6 +452,23 @@ fn error_view_over_the_page_area_is_covered_and_retry_reloads() {
     assert_eq!(h.take_intents(), vec![Intent::Reload(SessionId::new(1))]);
 }
 
+/// Why: the sentence used to touch both screen edges (seen in the iOS simulator at 402 pt).
+/// It must keep side margins and wrap, whatever the width.
+#[test]
+fn error_text_keeps_side_margins_and_wraps() {
+    let mut failed = session(1, SessionState::Failed, "https://bad.example/", None);
+    failed.failure = Some(krypa_core::FailureReason::LoadFailed(LoadErrorKind::Tls));
+    let h = Harness::new(browser_state(failed));
+    let body = h.bounds(strings::ERROR_TLS);
+    assert!(body.min.x >= 16.0, "left edge at {}", body.min.x);
+    assert!(
+        body.max.x <= SCREEN.x - 16.0,
+        "right edge at {}",
+        body.max.x
+    );
+    assert!(body.height() > 20.0, "the sentence should wrap onto several lines");
+}
+
 #[test]
 fn crash_shows_a_distinct_error() {
     let mut crashed = session(1, SessionState::Failed, "https://down.example/", None);
