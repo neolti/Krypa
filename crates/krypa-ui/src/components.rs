@@ -5,8 +5,8 @@
 use egui::accesskit::Role;
 use egui::epaint::Vertex;
 use egui::{
-    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
-    Mesh, Modal, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
+    vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Label, Layout,
+    Margin, Mesh, Modal, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
     WidgetInfo,
 };
 use krypa_apps::IconPurpose;
@@ -84,12 +84,18 @@ pub fn text_button(ui: &mut Ui, t: &Tokens, label: &str, kind: ButtonKind) -> eg
 pub struct AddressFieldResult {
     /// The user asked to submit the text (Enter or the Go button).
     pub submitted: bool,
+    /// Where the text field is, in points.
+    pub rect: Rect,
+    /// The text field has keyboard focus: the host must show its keyboard.
+    pub has_focus: bool,
 }
 
 /// The search/address field with its Go button. The caller owns the text and decides what
 /// it means; the field never interprets it.
 pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressFieldResult {
     let mut submitted = false;
+    let mut rect = Rect::NOTHING;
+    let mut has_focus = false;
     ui.horizontal(|ui| {
         let go_width = 64.0;
         let field_width = (ui.available_width() - go_width - ui.spacing().item_spacing.x).max(80.0);
@@ -102,6 +108,13 @@ pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressField
                 .font(FontId::proportional(17.0))
                 .align(Align2::LEFT_CENTER),
         );
+        rect = resp.rect;
+        has_focus = resp.has_focus();
+        // A keyboard shrinks the visible area (the host reports it as a safe-area inset):
+        // keep the focused field in view, also after the area changed under it.
+        if has_focus && !ui.clip_rect().contains_rect(resp.rect) {
+            resp.scroll_to_me(Some(Align::Center));
+        }
         // The hint is only a placeholder; give assistive technology a real name.
         ui.ctx().accesskit_node_builder(resp.id, |node| {
             node.set_label(strings::ADDRESS_FIELD_LABEL);
@@ -121,7 +134,11 @@ pub fn address_field(ui: &mut Ui, t: &Tokens, text: &mut String) -> AddressField
         );
         submitted |= go.clicked();
     });
-    AddressFieldResult { submitted }
+    AddressFieldResult {
+        submitted,
+        rect,
+        has_focus,
+    }
 }
 
 /// The icon of an app card: an uploaded texture and how the manifest says it may be used.
@@ -408,6 +425,9 @@ pub fn loading_indicator(ui: &mut Ui, t: &Tokens, reduced_motion: bool, label: &
     });
 }
 
+/// Space kept free on each side of the error text, in points.
+const ERROR_SIDE_MARGIN: f32 = 24.0;
+
 /// Full-area error message with one retry button. Returns true when retry was pressed.
 pub fn error_view(ui: &mut Ui, t: &Tokens, title: &str, body: &str, retry: &str) -> bool {
     let mut pressed = false;
@@ -417,7 +437,15 @@ pub fn error_view(ui: &mut Ui, t: &Tokens, title: &str, body: &str, retry: &str)
         paint_icon(ui.painter(), rect, Icon::Warning, t.danger);
         ui.add_space(8.0);
         ui.label(RichText::new(title).size(20.0).strong().color(t.text));
-        ui.label(RichText::new(body).color(t.text_muted));
+        // The sentence wraps inside side margins instead of running edge to edge.
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 2.0 * ERROR_SIDE_MARGIN).max(120.0));
+            ui.add(
+                Label::new(RichText::new(body).color(t.text_muted))
+                    .wrap()
+                    .halign(Align::Center),
+            );
+        });
         ui.add_space(12.0);
         pressed = text_button(ui, t, retry, ButtonKind::Primary).clicked();
     });

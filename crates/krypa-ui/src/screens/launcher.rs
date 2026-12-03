@@ -7,7 +7,9 @@ use super::Insets;
 use crate::app_icons::choose_icon;
 use crate::components::{address_field, app_card, icon_button, list_row, CardIcon};
 use crate::icons::Icon;
-use crate::state::{display_origin_of, AppState, FrameOutput, Intent, Screen};
+use crate::state::{
+    display_origin_of, AppState, FrameOutput, Intent, Screen, TextInputRequest, TextPurpose,
+};
 use crate::strings;
 use crate::theme::Tokens;
 
@@ -74,6 +76,16 @@ fn content(ui: &mut Ui, state: &mut AppState, t: &Tokens, out: &mut FrameOutput)
     let field = address_field(ui, t, &mut state.address_input);
     if state.address_input != before {
         state.address_error = None;
+    }
+    if field.has_focus {
+        out.text_input = Some(TextInputRequest {
+            rect: field.rect,
+            purpose: TextPurpose::Address,
+            placeholder: strings::ADDRESS_FIELD_LABEL,
+            background: ui.visuals().extreme_bg_color.to_array(),
+            text: t.text.to_array(),
+            accent: t.accent.to_array(),
+        });
     }
     if field.submitted {
         submit(state, out);

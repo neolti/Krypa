@@ -26,6 +26,6 @@ mod tests;
 pub use screens::KrypaUi;
 pub use state::{
     display_origin_of, security_for, session_url, AppState, FrameOutput, InstallPrompt, Intent,
-    PermissionPrompt, RecentEntry, Screen,
+    PermissionPrompt, RecentEntry, Screen, TextInputRequest, TextPurpose,
 };
 pub use theme::ThemeChoice;

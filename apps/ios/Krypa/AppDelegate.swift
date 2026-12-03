@@ -21,6 +21,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 /// reports; the Metal view stays underneath and draws the chrome around it.
 final class RootViewController: UIViewController {
     private var engine: KrypaEngine?
+    private var textInput: KrypaTextInputController?
+    private var accessibility: KrypaAccessibilityController?
 
     override func loadView() {
         let container = UIView()
@@ -34,7 +36,16 @@ final class RootViewController: UIViewController {
         metal.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(metal)
         let engine = KrypaEngine(container: view, host: metal)
-        metal.onFrame = { [weak engine] in engine?.afterFrame() }
+        // The native text field sits above the web view, the engine places the web view.
+        let textInput = KrypaTextInputController(container: view, host: metal)
+        let accessibility = KrypaAccessibilityController(host: metal)
+        metal.onFrame = { [weak engine, weak textInput, weak accessibility] in
+            engine?.afterFrame()
+            textInput?.afterFrame()
+            accessibility?.afterFrame(nativeFieldActive: textInput?.isActive ?? false)
+        }
         self.engine = engine
+        self.textInput = textInput
+        self.accessibility = accessibility
     }
 }

@@ -21,9 +21,11 @@ use krypa_ui::app_icons::IconDecodeError;
 use krypa_ui::{AppState, FrameOutput, Intent, KrypaUi, Screen};
 use url::Url;
 
+use crate::accessibility::Accessibility;
 use crate::geometry::Viewport;
 use crate::input::{Phase, TouchTracker};
 use crate::placement::{placement, Placement};
+use crate::text_input::{sanitize, TextError, TextEventKind, TextInput, TextInputInfo};
 use crate::wire::HostEvent;
 
 /// Live web views kept at once; matches the desktop harness so behaviour stays comparable.
@@ -71,6 +73,17 @@ pub struct App {
     commands: VecDeque<EngineCommand>,
     placement: Placement,
     search: SearchConfig,
+    text: TextInput,
+    a11y: Accessibility,
+}
+
+/// Why a text event from the shell changed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEventError {
+    /// It belongs to a focus that has ended (or none is active): ignore it.
+    Stale,
+    /// The text was refused; the shell is told to take the stored text back.
+    Invalid(TextError),
 }
 
 impl App {
@@ -87,8 +100,11 @@ impl App {
         );
         let mut state = AppState::new();
         state.sync_sessions(&manager);
+        let ctx = egui::Context::default();
+        // The chrome's accessibility elements (VoiceOver, XCUITest) come from this tree.
+        ctx.enable_accesskit();
         Ok(Self {
-            ctx: egui::Context::default(),
+            ctx,
             manager,
             state,
             events: Vec::new(),
@@ -98,7 +114,83 @@ impl App {
             commands: VecDeque::new(),
             placement: Placement::NONE,
             search: SearchConfig::default(),
+            text: TextInput::default(),
+            a11y: Accessibility::default(),
         })
+    }
+
+    /// The native text field the shell should show, or `None` when no field has focus (the
+    /// keyboard is then hidden).
+    #[must_use]
+    pub fn text_input_info(&self) -> Option<TextInputInfo> {
+        self.text.info(&self.state.address_input)
+    }
+
+    /// The keyboard now reaches `overlap` points up from the bottom edge (0 = hidden).
+    pub fn set_keyboard_overlap(&mut self, overlap: f32) {
+        self.text.set_keyboard(overlap);
+    }
+
+    /// The accessibility elements of the last frame and their revision.
+    #[must_use]
+    pub fn accessibility(&self) -> &Accessibility {
+        &self.a11y
+    }
+
+    /// One event from the native text field. The text is untrusted (see
+    /// [`crate::text_input::sanitize`]); the focus number rejects late events.
+    ///
+    /// # Errors
+    /// [`TextEventError::Stale`] when `generation` is not the focus active now;
+    /// [`TextEventError::Invalid`] when the bytes are not acceptable text.
+    pub fn text_input_event(
+        &mut self,
+        generation: u64,
+        kind: TextEventKind,
+        raw: &[u8],
+    ) -> Result<(), TextEventError> {
+        if !self.text.is_current(generation) {
+            return Err(TextEventError::Stale);
+        }
+        if kind == TextEventKind::Dismiss {
+            // The keyboard went away without a submit: the field gives up its focus, which
+            // ends this focus on the next frame.
+            self.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            self.ctx.request_repaint();
+            return Ok(());
+        }
+        let stored = match sanitize(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                self.text.resync();
+                return Err(TextEventError::Invalid(e));
+            }
+        };
+        let received = std::str::from_utf8(raw).unwrap_or_default();
+        self.text.accepted(received, &stored);
+        if self.state.address_input != stored {
+            self.state.address_input = stored;
+            self.state.address_error = None;
+        }
+        if kind == TextEventKind::Submit {
+            // The same key press a hardware keyboard would make: the field ends its focus and
+            // the launcher submits through `classify_input`.
+            for pressed in [true, false] {
+                self.events.push(Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        self.ctx.request_repaint();
+        Ok(())
     }
 
     /// The view changed size, scale or insets.
@@ -346,7 +438,10 @@ impl App {
     pub fn frame(&mut self, time: f64) -> Frame {
         let mut input = RawInput {
             screen_rect: Some(self.viewport.screen_rect()),
-            safe_area_insets: Some(self.viewport.safe_area_insets()),
+            safe_area_insets: Some(
+                self.viewport
+                    .safe_area_insets_with_keyboard(self.text.keyboard_for_layout()),
+            ),
             time: Some(time),
             events: std::mem::take(&mut self.events),
             focused: true,
@@ -365,6 +460,15 @@ impl App {
         let full = self.ctx.run_pass(input, |ctx| {
             ui = KrypaUi::frame(ctx, state);
         });
+        if let Some(update) = &full.platform_output.accesskit_update {
+            self.a11y.update(update);
+        }
+        let visible = ui
+            .text_input
+            .as_ref()
+            .is_none_or(|r| self.ctx.content_rect().intersects(r.rect));
+        self.text
+            .update(ui.text_input.clone(), visible, &self.state.address_input);
         let intents = std::mem::take(&mut ui.intents);
         let ran_intents = !intents.is_empty();
         self.execute_intents(intents);

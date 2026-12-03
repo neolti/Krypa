@@ -126,6 +126,45 @@ int32_t krypa_view_decide_navigation(KrypaView *view, uint64_t session, const ui
 /* Where the web view goes after the last krypa_view_render. */
 int32_t krypa_view_web_placement(KrypaView *view, KrypaPlacement *out);
 
+/* ---- Text input, keyboard, accessibility (docs/adr/0004-text-input-and-accessibility.md) ----
+ * Rust tells the shell when a text field has focus; the shell shows its own UITextField over
+ * the field's rectangle and sends the text back. Everything coming back is untrusted. */
+
+/* krypa_view_text_input_event kinds. */
+enum {
+    KRYPA_TEXT_SET = 0,      /* the field's text changed */
+    KRYPA_TEXT_SUBMIT = 1,   /* the return key ("Go") */
+    KRYPA_TEXT_DISMISS = 2   /* the keyboard or the field went away without a submit */
+};
+
+/* Largest text the shell may send in one event, in bytes. Rust keeps at most 8192 after
+ * stripping control characters. */
+enum { KRYPA_MAX_TEXT_BYTES = 1048576 };
+
+/* The native text field to show, as JSON: generation, revision, purpose, placeholder, rect
+ * [x, y, w, h] in points, visible, background, text_color, accent (RGBA arrays), text.
+ * *out_len = 0 with KRYPA_OK: no field has focus (hide the keyboard). Too small a buffer:
+ * KRYPA_ERR_BUFFER_TOO_SMALL, *out_len = size needed. Put the text into the field only when
+ * `revision` changed (Rust changed it; never while composing). */
+int32_t krypa_view_text_input(KrypaView *view, uint8_t *buf, size_t cap, size_t *out_len);
+
+/* One event from the field. `generation` is the one from krypa_view_text_input. text: the
+ * field's whole text, UTF-8 (may be empty; ignored for DISMISS). Invalid UTF-8 or too long:
+ * KRYPA_ERR_INVALID_ARG (re-read krypa_view_text_input and take its text). KRYPA_ERR_REJECTED:
+ * that focus has ended, ignore. */
+int32_t krypa_view_text_input_event(KrypaView *view, uint64_t generation, uint32_t kind,
+                                    const uint8_t *text, size_t len);
+
+/* Points the keyboard reaches up from the bottom edge of the view (0 = hidden; 0 for a
+ * floating keyboard). Applied only while Rust's own field has focus. */
+int32_t krypa_view_set_keyboard(KrypaView *view, float overlap);
+
+/* Accessibility elements of the last frame as a JSON array of {role: button|textfield|text,
+ * label, x, y, w, h, enabled}, in points in the Metal view. *out_revision is always set; if it
+ * equals known_revision nothing is written and *out_len = 0. */
+int32_t krypa_view_accessibility(KrypaView *view, uint64_t known_revision, uint8_t *buf,
+                                 size_t cap, size_t *out_len, uint64_t *out_revision);
+
 #ifdef KRYPA_DEBUG_START_URL
 /* TEST ONLY. Exists only in libraries built with the `debug-start-url` feature. */
 int32_t krypa_debug_open_url(KrypaView *view, const uint8_t *url, size_t len);

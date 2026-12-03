@@ -10,11 +10,13 @@
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod accessibility;
 pub mod app;
 pub mod geometry;
 pub mod input;
 pub mod placement;
 pub mod security;
+pub mod text_input;
 pub mod view;
 pub mod wire;
 
@@ -23,3 +25,5 @@ pub mod ffi;
 #[cfg(target_vendor = "apple")]
 #[allow(unsafe_code)]
 mod gpu;
+#[cfg(test)]
+mod input_flow_tests;

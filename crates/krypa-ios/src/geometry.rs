@@ -36,6 +36,21 @@ pub struct Insets {
     pub right: f32,
 }
 
+/// The keyboard never covers more than this share of the view height. Larger values (a bad
+/// report from the shell) are clamped so the content area cannot vanish.
+const MAX_KEYBOARD_SHARE: f32 = 0.6;
+
+/// The bottom inset while a keyboard may be up. The keyboard covers the home-indicator area,
+/// so it replaces the safe-area inset instead of adding to it. Not finite or negative counts
+/// as no keyboard.
+#[must_use]
+pub fn bottom_inset(safe_bottom: f32, keyboard: f32, view_height: f32) -> f32 {
+    if !keyboard.is_finite() || keyboard <= 0.0 {
+        return safe_bottom;
+    }
+    safe_bottom.max(keyboard.min(view_height * MAX_KEYBOARD_SHARE))
+}
+
 /// A validated view geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -105,11 +120,19 @@ impl Viewport {
     /// The insets in egui's type, for `RawInput::safe_area_insets`.
     #[must_use]
     pub fn safe_area_insets(&self) -> egui::SafeAreaInsets {
+        self.safe_area_insets_with_keyboard(0.0)
+    }
+
+    /// Like [`Viewport::safe_area_insets`], with the on-screen keyboard taken into account:
+    /// `keyboard` is how far it reaches up from the bottom edge, in points.
+    #[must_use]
+    pub fn safe_area_insets_with_keyboard(&self, keyboard: f32) -> egui::SafeAreaInsets {
+        let height = self.height_px as f32 / self.scale;
         egui::SafeAreaInsets(egui::epaint::MarginF32 {
             left: self.insets.left,
             right: self.insets.right,
             top: self.insets.top,
-            bottom: self.insets.bottom,
+            bottom: bottom_inset(self.insets.bottom, keyboard, height),
         })
     }
 }
@@ -151,6 +174,40 @@ mod tests {
         let vp = Viewport::new(1179, 2556, 3.0, insets).unwrap();
         let egui::SafeAreaInsets(m) = vp.safe_area_insets();
         assert_eq!((m.top, m.left, m.bottom, m.right), (59.0, 1.0, 34.0, 2.0));
+    }
+
+    /// Why: the keyboard covers the home indicator, so adding both would leave a gap of
+    /// dead space above the keyboard.
+    #[test]
+    fn the_keyboard_replaces_the_home_indicator_inset_instead_of_adding_to_it() {
+        assert_eq!(bottom_inset(34.0, 336.0, 852.0), 336.0);
+        // A hardware keyboard / floating keyboard reports 0: the safe area stays.
+        assert_eq!(bottom_inset(34.0, 0.0, 852.0), 34.0);
+        // A keyboard lower than the indicator inset (cannot happen, but is harmless).
+        assert_eq!(bottom_inset(34.0, 10.0, 852.0), 34.0);
+    }
+
+    #[test]
+    fn nonsense_keyboard_heights_never_swallow_the_content_area() {
+        for k in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50.0] {
+            assert_eq!(bottom_inset(34.0, k, 852.0), 34.0, "{k}");
+        }
+        // Larger than the screen: clamped to 60 % of the height.
+        assert_eq!(bottom_inset(34.0, 5000.0, 852.0), 852.0 * 0.6);
+    }
+
+    #[test]
+    fn the_keyboard_reaches_egui_as_the_bottom_safe_area() {
+        let insets = Insets {
+            top: 59.0,
+            bottom: 34.0,
+            ..NO_INSETS
+        };
+        let vp = Viewport::new(1179, 2556, 3.0, insets).unwrap();
+        let egui::SafeAreaInsets(m) = vp.safe_area_insets_with_keyboard(300.0);
+        assert_eq!((m.top, m.bottom), (59.0, 300.0));
+        let egui::SafeAreaInsets(m) = vp.safe_area_insets_with_keyboard(0.0);
+        assert_eq!(m.bottom, 34.0);
     }
 
     #[test]
