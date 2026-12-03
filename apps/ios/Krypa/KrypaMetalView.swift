@@ -17,6 +17,18 @@ final class KrypaMetalView: UIView {
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
+    /// The chrome's accessibility elements, set by KrypaAccessibilityController from what
+    /// Rust reports. The view itself is only their container.
+    var accessibilityElementList: [UIAccessibilityElement] = []
+    override var isAccessibilityElement: Bool {
+        get { false }
+        set {}
+    }
+    override var accessibilityElements: [Any]? {
+        get { accessibilityElementList }
+        set {}
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
@@ -128,6 +140,19 @@ final class KrypaMetalView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches, UInt32(KRYPA_TOUCH_MOVED)) }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches, UInt32(KRYPA_TOUCH_ENDED)) }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches, UInt32(KRYPA_TOUCH_CANCELLED)) }
+
+    /// A tap made by accessibility activation (VoiceOver): the same touches a finger makes.
+    func syntheticTap(at point: CGPoint) {
+        guard let core, !core.dead else { return }
+        let id: UInt64 = UInt64.max
+        core.touch(id: id, phase: UInt32(KRYPA_TOUCH_BEGAN), x: Float(point.x), y: Float(point.y))
+        wake()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
+            guard let self, let core = self.core, !core.dead else { return }
+            core.touch(id: id, phase: UInt32(KRYPA_TOUCH_ENDED), x: Float(point.x), y: Float(point.y))
+            self.wake()
+        }
+    }
 
     private func forward(_ touches: Set<UITouch>, _ phase: UInt32) {
         guard let core, !core.dead else { return }

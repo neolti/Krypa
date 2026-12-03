@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import UIKit
 
 /// Test-only log line the CI script waits for. Compiled out unless the debug start-URL
 /// feature is on (Debug configuration only), so a release build prints nothing.
@@ -115,6 +116,67 @@ final class KrypaCore {
         return p
     }
 
+    // MARK: text input, keyboard, accessibility
+
+    /// The native text field Rust wants on screen, or nil when no text field has focus.
+    func textInput() -> TextInputInfo? {
+        guard let handle, !dead else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        var length = 0
+        var status = buffer.withUnsafeMutableBufferPointer { b in
+            krypa_view_text_input(handle, b.baseAddress, b.count, &length)
+        }
+        if status == Int32(KRYPA_ERR_BUFFER_TOO_SMALL) {
+            buffer = [UInt8](repeating: 0, count: length)
+            status = buffer.withUnsafeMutableBufferPointer { b in
+                krypa_view_text_input(handle, b.baseAddress, b.count, &length)
+            }
+        }
+        guard check(status, "text input"), length > 0, length <= buffer.count,
+            let json = try? JSONSerialization.jsonObject(with: Data(buffer[0..<length])) as? [String: Any]
+        else { return nil }
+        return TextInputInfo(json)
+    }
+
+    /// One event from the native field. Returns the status; the text is never logged.
+    @discardableResult
+    func textEvent(generation: UInt64, kind: UInt32, text: String) -> Int32 {
+        guard let handle, !dead else { return Int32(KRYPA_ERR_NULL) }
+        let bytes = Array(text.utf8)
+        let status = bytes.withUnsafeBufferPointer { b in
+            krypa_view_text_input_event(handle, generation, kind, b.baseAddress, b.count)
+        }
+        check(status, "text event")
+        return status
+    }
+
+    /// How far the keyboard reaches up from the bottom edge, in points (0 = hidden).
+    func setKeyboard(overlap: CGFloat) {
+        guard let handle, !dead else { return }
+        check(krypa_view_set_keyboard(handle, Float(overlap)), "set keyboard")
+    }
+
+    /// The accessibility elements, or nil when they are unchanged since `known`.
+    func accessibility(known: UInt64) -> (revision: UInt64, elements: [[String: Any]])? {
+        guard let handle, !dead else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var length = 0
+        var revision: UInt64 = 0
+        var status = buffer.withUnsafeMutableBufferPointer { b in
+            krypa_view_accessibility(handle, known, b.baseAddress, b.count, &length, &revision)
+        }
+        if status == Int32(KRYPA_ERR_BUFFER_TOO_SMALL) {
+            buffer = [UInt8](repeating: 0, count: length)
+            status = buffer.withUnsafeMutableBufferPointer { b in
+                krypa_view_accessibility(handle, known, b.baseAddress, b.count, &length, &revision)
+            }
+        }
+        guard check(status, "accessibility"), length > 0, length <= buffer.count,
+            let json = try? JSONSerialization.jsonObject(with: Data(buffer[0..<length])) as? [[String: Any]]
+        else { return nil }
+        return (revision, json)
+    }
+
     #if KRYPA_DEBUG_START_URL
     /// TEST ONLY: open a start URL without a keyboard.
     func debugOpen(_ url: String) {
@@ -127,4 +189,39 @@ final class KrypaCore {
         ciLog("debug-start-url status=\(status)")
     }
     #endif
+}
+
+/// What Rust says about the native text field (see `krypa_view_text_input`). Every value is
+/// read defensively: a missing or mistyped key gives a safe default, never a crash.
+struct TextInputInfo {
+    let generation: UInt64
+    let revision: UInt64
+    let placeholder: String
+    let rect: CGRect
+    let visible: Bool
+    let background: UIColor
+    let textColor: UIColor
+    let accent: UIColor
+    let text: String
+
+    init?(_ json: [String: Any]) {
+        guard let generation = (json["generation"] as? NSNumber)?.uint64Value, generation != 0 else { return nil }
+        self.generation = generation
+        revision = (json["revision"] as? NSNumber)?.uint64Value ?? 0
+        placeholder = json["placeholder"] as? String ?? ""
+        let r = (json["rect"] as? [NSNumber])?.map { CGFloat(truncating: $0) } ?? []
+        rect = r.count == 4 ? CGRect(x: r[0], y: r[1], width: r[2], height: r[3]) : .zero
+        visible = json["visible"] as? Bool ?? false
+        background = TextInputInfo.color(json["background"], fallback: .systemBackground)
+        textColor = TextInputInfo.color(json["text_color"], fallback: .label)
+        accent = TextInputInfo.color(json["accent"], fallback: .systemBlue)
+        text = json["text"] as? String ?? ""
+    }
+
+    private static func color(_ value: Any?, fallback: UIColor) -> UIColor {
+        guard let c = (value as? [NSNumber])?.map({ CGFloat(truncating: $0) / 255 }), c.count == 4 else {
+            return fallback
+        }
+        return UIColor(red: c[0], green: c[1], blue: c[2], alpha: c[3])
+    }
 }
