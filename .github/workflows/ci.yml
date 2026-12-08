@@ -112,6 +112,24 @@ jobs:
           ps -p "$PID" > /dev/null
       - name: Web content scenarios (http, certificate error, https) with screenshots
         run: .github/scripts/ios-sim-scenarios.sh
+      - name: XCUITest - real taps and typing (keyboard, loading, history, dialogs, rotation)
+        run: |
+          set -eu
+          mkdir -p artifacts/ui
+          # No first-run keyboard tutorials; the software keyboard must be the one shown.
+          for key in DidShowGestureKeyboardIntroduction DidShowContinuousPathIntroduction; do
+            xcrun simctl spawn "$UDID" defaults write com.apple.keyboard.preferences "$key" -bool true || true
+          done
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false || true
+          xcrun simctl terminate "$UDID" app.krypa.ios 2>/dev/null || true
+          set -o pipefail
+          TEST_RUNNER_KRYPA_SHOTS="$PWD/artifacts/ui" xcodebuild test             -project apps/ios/Krypa.xcodeproj -scheme Krypa -configuration Debug             -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build             -only-testing:KrypaUITests -resultBundlePath artifacts/ui.xcresult             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO 2>&1 | tee artifacts/xcuitest.log
+      - name: UI test screenshots are there
+        run: |
+          set -eu
+          for name in keyboard-typed page-loaded external-dialog landscape; do
+            test -s "artifacts/ui/$name.png" || { echo "::error::missing screenshot $name.png"; exit 1; }
+          done
       - name: Collect crash reports and system log on failure
         if: failure()
         run: |

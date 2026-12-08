@@ -18,6 +18,9 @@ targets:
     platform: iOS
     sources:
       - path: Krypa
+    scheme:
+      testTargets:
+        - KrypaUITests
     info:
       path: Krypa/Info.plist
       properties:
@@ -56,3 +59,17 @@ targets:
           # feature for this configuration; Release has neither the flag nor the symbol.
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG KRYPA_DEBUG_START_URL
           OTHER_SWIFT_FLAGS: -Xcc -DKRYPA_DEBUG_START_URL
+  # Real taps and typing in the simulator (CI): apps/ios/KrypaUITests. Debug only, never
+  # part of the app, and not built by the Release build.
+  KrypaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: KrypaUITests
+    dependencies:
+      - target: Krypa
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.krypa.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Krypa

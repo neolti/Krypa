@@ -235,6 +235,47 @@ fn launcher_has_address_field_on_first_frame() {
     );
 }
 
+/// Why: a native keyboard follows this signal. It must be on exactly while the address
+/// field has focus, with the field's own rectangle, and off again after submit or after a
+/// tap anywhere else, or the keyboard would stay up over a page.
+#[test]
+fn text_input_is_requested_exactly_while_the_address_field_has_focus() {
+    let mut h = Harness::new(launcher_state());
+    assert!(h.last.text_input.is_none(), "no focus, no keyboard");
+
+    h.request(strings::ADDRESS_FIELD_LABEL, Action::Focus);
+    let request = h.last.text_input.clone().expect("focused field");
+    assert_eq!(request.purpose, crate::TextPurpose::Address);
+    assert_eq!(request.rect, h.bounds(strings::ADDRESS_FIELD_LABEL));
+    assert_eq!(request.placeholder, strings::ADDRESS_FIELD_LABEL);
+    assert_eq!(
+        request.background[3], 255,
+        "opaque, so it can hide the field"
+    );
+
+    // A tap on empty space (the header, far from every control) takes the focus away.
+    let away = pos2(200.0, 600.0);
+    for pressed in [true, false] {
+        h.events.push(Event::PointerMoved(away));
+        h.events.push(Event::PointerButton {
+            pos: away,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    h.settle();
+    assert!(
+        h.last.text_input.is_none(),
+        "tapping outside hides the keyboard"
+    );
+
+    h.request(strings::ADDRESS_FIELD_LABEL, Action::Focus);
+    assert!(h.last.text_input.is_some());
+    h.type_into_address_field_and_submit("example.com");
+    assert!(h.last.text_input.is_none(), "submitting hides the keyboard");
+}
+
 /// Why: URL validation lives in krypa-navigation. The UI must hand over exactly what
 /// `classify_input` returns and never invent a URL of its own.
 #[test]
@@ -450,6 +491,26 @@ fn error_view_over_the_page_area_is_covered_and_retry_reloads() {
     assert!(h.has_text(strings::RETRY));
     h.click(strings::RETRY);
     assert_eq!(h.take_intents(), vec![Intent::Reload(SessionId::new(1))]);
+}
+
+/// Why: the sentence used to touch both screen edges (seen in the iOS simulator at 402 pt).
+/// It must keep side margins and wrap, whatever the width.
+#[test]
+fn error_text_keeps_side_margins_and_wraps() {
+    let mut failed = session(1, SessionState::Failed, "https://bad.example/", None);
+    failed.failure = Some(krypa_core::FailureReason::LoadFailed(LoadErrorKind::Tls));
+    let h = Harness::new(browser_state(failed));
+    let body = h.bounds(strings::ERROR_TLS);
+    assert!(body.min.x >= 16.0, "left edge at {}", body.min.x);
+    assert!(
+        body.max.x <= SCREEN.x - 16.0,
+        "right edge at {}",
+        body.max.x
+    );
+    assert!(
+        body.height() > 20.0,
+        "the sentence should wrap onto several lines: {body:?}"
+    );
 }
 
 #[test]
